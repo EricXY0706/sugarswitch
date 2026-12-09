@@ -2822,7 +2822,7 @@ class designer_report:
     <h3>Glycosylation Predictions</h3>
     <div class="table-wrap">
         <table class="data-table">
-            <thead><tr><th>Site</th><th>WT Sequon</th><th>Mut Sequon</th><th>State</th><th>Probability</th><th>Prediction</th></tr></thead>
+            <thead><tr><th>WT Site</th><th>WT Sequon</th><th>Mut Sequon</th><th>State</th><th>Probability</th><th>Prediction</th></tr></thead>
             <tbody>{prob_rows}</tbody>
         </table>
     </div>

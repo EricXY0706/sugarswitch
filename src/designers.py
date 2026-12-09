@@ -1,13 +1,16 @@
+import ast
 import time
 import re
 import warnings
 import os
 import subprocess
 from pathlib import Path
+from typing import List, Union
 import shutil
 import yaml
 import pandas as pd
 import numpy as np
+import random
 
 from Bio import SeqIO
 import torch
@@ -42,9 +45,9 @@ def prepare_seq(
     suffix: str = None,
     chain_id: str = "A",
     num_gly_sites: int = 3,
-    trial_times: list = [0],
+    trial_times: list = None,
     combination_id: int = 0,
-    design_sites: str = None,
+    design_sites: Union[str, List[int]] = None,
 ):
     filename = name if name else Path(input_fasta_file).name.split(".")[0]
     modify_seq_id = (ord(chain_id) - ord("A") + 1)
@@ -57,6 +60,8 @@ def prepare_seq(
     mut_sequons = {}
     states = {}
     designed_sites = {}
+    if trial_times is None:
+        trial_times = [0] * num_gly_sites
     max_trials = [0] * num_gly_sites
     num_combinations = 0
     
@@ -66,57 +71,72 @@ def prepare_seq(
         count_r += seq_num
         
         if count_l < modify_seq_id and count_r >= modify_seq_id:
-            seq = str(rec.seq)
-            wt_seq = seq
-            seq_to_design = seq
-            sampled_sites, num_combinations = sample_sites(
-                structure_file=wt_structure_file,
-                scoring_df=f"{output_dir}/{filename}_prefilter_result_{suffix}.csv",
-                conservation_df=conservation_df,
-                coupling_strength=coupling_strength,
-                interaction_dict=interaction_dict,
-                rsasa_index_dict=rsasa_index_dict,
-                chain_id=chain_id,
-                wt_seq=wt_seq,
-                num_sites_per_comb=num_gly_sites,
-                combination_id=combination_id,
-                return_num_combinations=True,
-            )
-            sampled_sites = sorted(sampled_sites, reverse=True)
-            
-            import ast
-            if design_sites:
-                sampled_sites = ast.literal_eval(design_sites)
-            
-            for i, s in enumerate(sampled_sites):
-                gly_site_seqid = len(sampled_sites) - 1 - i
-                prev_len = len(seq_to_design)
-                window_start = max(s - 2, 0)
-                seq_to_design, wt_sequon, mut_sequon, state, n_offset, num_motifs = add_single_mutation(
-                    chain_id=chain_id,
-                    site=s,
-                    wt_seq=seq_to_design,
+            wt_seq = str(rec.seq)
+            if isinstance(design_sites, str) and design_sites:
+                site_pool = ast.literal_eval(design_sites)
+                if not isinstance(site_pool, (list, tuple)):
+                    raise ValueError("--design_sites must be a list of WT positions.")
+                if any(type(site) is not int or not 1 <= site <= len(wt_seq) for site in site_pool):
+                    raise ValueError(f"--design_sites must contain integer WT positions from 1 to {len(wt_seq)}.")
+                if len(set(site_pool)) != len(site_pool):
+                    raise ValueError("--design_sites must contain unique WT positions.")
+                if num_gly_sites > len(site_pool):
+                    raise ValueError("--num_gly_sites cannot exceed the number of positions in --design_sites.")
+                sampled_sites = random.sample(site_pool, num_gly_sites)
+            elif isinstance(design_sites, list):
+                sampled_sites = design_sites
+            else:
+                sampled_sites, num_combinations = sample_sites(
+                    structure_file=wt_structure_file,
+                    scoring_df=f"{output_dir}/{filename}_prefilter_result_{suffix}.csv",
                     conservation_df=conservation_df,
                     coupling_strength=coupling_strength,
                     interaction_dict=interaction_dict,
                     rsasa_index_dict=rsasa_index_dict,
-                    N_minus_1_aa=wt_seq[s-2] if s > 1 else "X",
-                    N_plus_1_aa=wt_seq[s] if s <= (len(wt_seq) - 1) else "X",
-                    N_plus_2_aa=wt_seq[s+1] if s <= (len(wt_seq) - 2) else "X",
-                    trial_times=trial_times,
-                    gly_site_seqid=gly_site_seqid,
+                    chain_id=chain_id,
+                    wt_seq=wt_seq,
+                    num_sites_per_comb=num_gly_sites,
+                    combination_id=combination_id,
+                    return_num_combinations=True,
                 )
-                # Splicing this motif shifts every already-recorded (downstream,
-                # higher) designed site by the length change.
-                delta = len(seq_to_design) - prev_len
-                for k, (npos_k, start_k, len_k) in list(designed_sites.items()):
-                    designed_sites[k] = (npos_k + delta, start_k + delta, len_k)
-                designed_sites[s] = (window_start + n_offset + 1, window_start, len(mut_sequon))
-                max_trials[gly_site_seqid] = num_motifs - 1
-                # print(s, wt_sequon, mut_sequon, state, flush=True)
-                wt_sequons[s] = wt_sequon
-                mut_sequons[s] = mut_sequon
-                states[s] = state
+
+            # Assemble from the unchanged WT sequence. Only the output coordinates
+            # include the cumulative length changes of earlier replacements.
+            sampled_sites = sorted(sampled_sites)
+            pieces = []
+            wt_cursor = 0
+            length_change = 0
+            for site_index, site in enumerate(sampled_sites):
+                wt_start = max(site - 2, 0)
+                wt_end = min(site + 2, len(wt_seq))
+                if wt_start < wt_cursor:
+                    previous = sampled_sites[site_index - 1]
+                    raise ValueError(f"WT replacement windows overlap at sites {previous} and {site}.")
+                _, wt_sequon, mut_sequon, state, n_offset, num_motifs = add_single_mutation(
+                    chain_id=chain_id,
+                    site=site,
+                    wt_seq=wt_seq,
+                    conservation_df=conservation_df,
+                    coupling_strength=coupling_strength,
+                    interaction_dict=interaction_dict,
+                    rsasa_index_dict=rsasa_index_dict,
+                    N_minus_1_aa=wt_seq[site - 2] if site > 1 else "X",
+                    N_plus_1_aa=wt_seq[site] if site < len(wt_seq) else "X",
+                    N_plus_2_aa=wt_seq[site + 1] if site + 1 < len(wt_seq) else "X",
+                    trial_times=trial_times,
+                    gly_site_seqid=site_index,
+                )
+                pieces.extend((wt_seq[wt_cursor:wt_start], mut_sequon))
+                design_start = wt_start + length_change
+                designed_sites[site] = (design_start + n_offset + 1, design_start, len(mut_sequon))
+                length_change += len(mut_sequon) - (wt_end - wt_start)
+                wt_cursor = wt_end
+                max_trials[site_index] = num_motifs - 1
+                wt_sequons[site] = wt_sequon
+                mut_sequons[site] = mut_sequon
+                states[site] = state
+            pieces.append(wt_seq[wt_cursor:])
+            seq_to_design = "".join(pieces)
             seqs[rec.description] = seq_to_design
         else:
             seq = str(rec.seq)
@@ -124,11 +144,6 @@ def prepare_seq(
         count_l += seq_num
         
     asn_sites = {chain_id: [m.start() + 1 for m in re.finditer(r"N[^P][TS]", seq_to_design)]}
-    wt_sequons = dict(sorted(wt_sequons.items(), key=lambda x: x[0]))
-    mut_sequons = dict(sorted(mut_sequons.items(), key=lambda x: x[0]))
-    states = dict(sorted(states.items(), key=lambda x: x[0]))
-    designed_sites = dict(sorted(designed_sites.items(), key=lambda x: x[0]))
-
     return seq_to_design, asn_sites, seqs, wt_seq, sampled_sites, wt_sequons, mut_sequons, states, designed_sites, max_trials, num_combinations
     
 def _load_model(
@@ -550,16 +565,11 @@ def halludesign_esm(
         pos_probs = candidate["pos_probs"]
 
         designed_seqs_list.append(designed_seq)
-        pos_probs_list.append({
-            s: p
-            for s, p in zip(states.keys(), pos_probs.values())
-        })
+        designed_positions = {site: npos for site, (npos, _, _) in designed_sites.items()}
+        pos_probs_list.append({site: pos_probs[npos] for site, npos in designed_positions.items()})
         pos_probs_plot_list.append(pos_probs)
         sampled_sites_list.append(sampled_sites)
-        wt_sequons_list.append({
-            s: seq
-            for s, seq in zip(states.keys(), wt_sequons.values())
-        })
+        wt_sequons_list.append(wt_sequons)
         mut_sequons_list.append({
             s: designed_seq[start:start + mlen]
             for s, (npos, start, mlen) in designed_sites.items()
@@ -580,6 +590,7 @@ def halludesign_esm(
     for i in range(num_patterns):
         combination_id = i
         trial_times = [0] * num_gly_sites
+        pattern_design_sites = design_sites
         accepted_candidates = []
         candidate_pool = []
         while len(accepted_candidates) < num_designs_per_pattern:
@@ -597,9 +608,11 @@ def halludesign_esm(
                 num_gly_sites=num_gly_sites,
                 trial_times=trial_times,
                 combination_id=combination_id,
-                design_sites=design_sites,
+                design_sites=pattern_design_sites,
             )
-            
+            if design_sites:
+                pattern_design_sites = sampled_sites
+
             designed_positions = [npos for npos, _, _ in designed_sites.values()]
 
             context = {
