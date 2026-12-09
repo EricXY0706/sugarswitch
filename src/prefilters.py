@@ -22,7 +22,7 @@ def run_prefilters(
     input_structure_file: str,
     output_dir: str,
     name: str = None,
-    suffix: str = "",
+    suffix: str = None,
     protein_chain_id: str = "A",
     functional_hotspots: list = [],
     enable_glycan_grafting: bool = True,
@@ -74,7 +74,7 @@ def run_prefilters(
             lambda_J=basic_configs["evc_lambda_J"],
             cpu=basic_configs["evc_num_cpu"],
         )
-        conserverd_coupling_sites, conservation_df, coupling_strength = evc.run_evc_filters(
+        conserverd_sites, coupling_sites, conservation_df, coupling_strength = evc.run_evc_filters(
             secondary_structure=ss,
             conservation_threshold=basic_configs["conservation_threshold"],
             evc_threshold=basic_configs["evc_coupling_threshold"],
@@ -192,7 +192,7 @@ def run_prefilters(
                   "MutScore", "MutScore_NXST", "Clash"]
     ranker = BordaCount(**ranker_configs)
     df = ranker.compute_score(df)
-    if suffix[0] != "_":
+    if suffix and not suffix.startswith("_"):
         suffix = "_" + suffix
     df_file = f"{output_dir}/{filename}_prefilter_result{suffix}.csv"
     df.to_csv(df_file, index=False)
